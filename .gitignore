@@ -1,0 +1,30 @@
+# Runtime state
+counters.txt
+
+# Visual Studio and build output
+.vs/
+bin/
+obj/
+packages/
+*.user
+*.suo
+*.cache
+*.pdb
+
+# Binaries and precompiled data
+*.exe
+*.dll
+*.nupkg
+*.p7s
+*.sqlite
+*.lnk
+*.pdn
+
+# Certificates, keys and local secrets
+certificate/
+*.pfx
+*.key
+*.pem
+*.crt
+.well-known/acme-challenge/
+

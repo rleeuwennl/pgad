@@ -1,0 +1,197 @@
+<article class="box post">
+    <header class="style1">
+        <h2></h2>
+        <p>Kerk online</p>
+    </header>
+    <p>Hieronder vindt u de tekst van de huidige kerkdienst.</p>
+    <p>
+        <label for="kerk-online-taal">Taal / Language:</label>
+        <select id="kerk-online-taal">
+            <option value="nl">Nederlands</option>
+            <option value="en">English</option>
+            <option value="uk">Українська</option>
+            <option value="de">Deutsch</option>
+            <option value="pl">Polski</option>
+        </select>
+        <span id="kerk-online-status" style="margin-left: 1em;"></span>
+    </p>
+    <p>
+        <label><input type="checkbox" id="kerk-online-voorlezen" style="-webkit-appearance: checkbox; appearance: auto; width: 1.2em; height: 1.2em; vertical-align: middle;"> Voorlezen / Read aloud</label>
+        <span id="kerk-online-voorlezen-status" style="margin-left: 1em;"></span>
+    </p>
+    <textarea id="kerk-online-tekst" readonly rows="6" style="width: 100%; resize: vertical;" aria-label="Tekst van de huidige kerkdienst">Tekst wordt geladen...</textarea>
+    <div id="kerk-online-bron-blok" style="display: none; margin-top: 1em;">
+        <label for="kerk-online-bron">Brontekst (Nederlands):</label>
+        <textarea id="kerk-online-bron" readonly rows="6" style="width: 100%; resize: vertical;" aria-label="Nederlandse brontekst van de huidige kerkdienst"></textarea>
+    </div>
+</article>
+
+<script>
+(function () {
+    var box = document.getElementById('kerk-online-tekst');
+    var sourceBox = document.getElementById('kerk-online-bron');
+    var sourceBlock = document.getElementById('kerk-online-bron-blok');
+    var select = document.getElementById('kerk-online-taal');
+    var status = document.getElementById('kerk-online-status');
+    var speakBox = document.getElementById('kerk-online-voorlezen');
+    var speakStatus = document.getElementById('kerk-online-voorlezen-status');
+    // One element is reused for all lines; iOS only allows playback on an element unlocked by a tap
+    var audio = new Audio();
+    var queue = [];              // promises of audio object urls, in playing order
+    var playing = false;
+    var generation = 0;          // invalidates queued audio after a stop
+    var current = null;
+    var silence = 'data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQAAAAA=';
+    var stream = new EventSource('/api/kerkonline/stream');
+    var dutch = '';              // full Dutch text as sent by the server
+    var cache = {};              // cache[lang][dutchLine] = translation
+    var renderId = 0;
+
+    try { select.value = localStorage.getItem('kerk-online-taal') || 'nl'; } catch (e) { }
+    if (!select.value) select.value = 'nl';
+
+    function setText(text) {
+        box.value = text;
+        box.scrollTop = box.scrollHeight;
+    }
+
+    // Only lines that are not cached yet are sent to the server, in batches
+    function translate(lines, lang) {
+        var c = cache[lang] = cache[lang] || Object.create(null);
+        var missing = [];
+        lines.forEach(function (l) {
+            if (l.trim() && !(l in c) && missing.indexOf(l) < 0) missing.push(l);
+        });
+
+        var requests = [];
+        for (var i = 0; i < missing.length; i += 100) {
+            (function (batch) {
+                requests.push(fetch('/api/kerkonline/translate', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ target: lang, lines: batch })
+                }).then(function (r) {
+                    if (!r.ok) throw new Error('translate ' + r.status);
+                    return r.json();
+                }).then(function (d) {
+                    batch.forEach(function (l, n) { c[l] = d.lines[n]; });
+                }));
+            })(missing.slice(i, i + 100));
+        }
+
+        return Promise.all(requests).then(function () {
+            return lines.map(function (l) { return l.trim() ? c[l] : l; });
+        });
+    }
+
+    function stopSpeaking() {
+        generation++;
+        queue = [];
+        playing = false;
+        audio.pause();
+    }
+
+    function playNext() {
+        if (playing || !queue.length) return;
+        playing = true;
+        var gen = generation;
+        queue.shift().then(function (src) {
+            if (gen !== generation) { URL.revokeObjectURL(src); return; }
+            if (current) URL.revokeObjectURL(current);
+            current = src;
+            audio.src = src;
+            return audio.play();
+        }).catch(function (err) {
+            if (gen !== generation || (err && err.name === 'AbortError')) return;
+            speakStatus.textContent = 'Voorlezen mislukt: ' + (err && err.message || err);
+            playing = false;
+            playNext();
+        });
+    }
+
+    audio.addEventListener('playing', function () { speakStatus.textContent = ''; });
+    audio.addEventListener('ended', function () { playing = false; playNext(); });
+    audio.addEventListener('error', function () {
+        if (!audio.getAttribute('src') || audio.getAttribute('src') === silence) return;
+        speakStatus.textContent = 'Voorlezen is nu niet beschikbaar.';
+        playing = false;
+        playNext();
+    });
+
+    // The server translates and synthesizes each Dutch line; the audio is fetched ahead of playback
+    function speakLines(chunk) {
+        if (!speakBox.checked) return;
+        var lang = select.value;
+        chunk.split(/\r?\n/).forEach(function (l) {
+            if (!l.trim()) return;
+            var item = fetch('/api/kerkonline/tts?lang=' + lang + '&line=' + encodeURIComponent(l)).then(function (r) {
+                if (!r.ok) throw new Error('server ' + r.status);
+                return r.blob();
+            }).then(function (blob) { return URL.createObjectURL(blob); });
+            item.catch(function () { });   // handled when the item is played
+            queue.push(item);
+        });
+        playNext();
+    }
+
+    function render() {
+        var lang = select.value;
+        var id = ++renderId;
+        status.textContent = '';
+
+        // The source box is only useful when the main box shows a translation
+        sourceBlock.style.display = lang === 'nl' ? 'none' : 'block';
+        sourceBox.value = dutch;
+        sourceBox.scrollTop = sourceBox.scrollHeight;
+
+        if (lang === 'nl') {
+            setText(dutch);
+            return;
+        }
+
+        translate(dutch.split(/\r?\n/), lang).then(function (lines) {
+            if (id === renderId) setText(lines.join('\n'));
+        }).catch(function () {
+            if (id !== renderId) return;
+            status.textContent = 'Vertalen is nu niet beschikbaar; Nederlandse tekst getoond.';
+            setText(dutch);
+        });
+    }
+
+    select.addEventListener('change', function () {
+        try { localStorage.setItem('kerk-online-taal', select.value); } catch (e) { }
+        stopSpeaking();
+        render();
+    });
+
+    // Browsers only allow audio after a user action, so the option is not remembered
+    speakBox.addEventListener('change', function () {
+        if (speakBox.checked) {
+            // Playing something inside the tap unlocks the element for later automatic playback
+            audio.src = silence;
+            audio.play().catch(function () { });
+        } else {
+            stopSpeaking();
+            speakStatus.textContent = '';
+        }
+    });
+
+    // Sent on (re)connect so the box is always in sync with the server
+    stream.addEventListener('full', function (e) { dutch = JSON.parse(e.data); stopSpeaking(); render(); });
+    stream.addEventListener('append', function (e) {
+        var chunk = JSON.parse(e.data);
+        dutch += chunk;
+        render();
+        speakLines(chunk);
+    });
+
+    // Fragment is replaced when navigating away; close the stream then
+    var guard = setInterval(function () {
+        if (!document.body.contains(box)) {
+            stream.close();
+            stopSpeaking();
+            clearInterval(guard);
+        }
+    }, 2000);
+})();
+</script>
