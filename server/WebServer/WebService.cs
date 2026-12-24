@@ -14,6 +14,10 @@ namespace RemoteInvoker
              * use http://localhost/api/Contacts to retrieve xml with contacts
              */
 
+            // Avoid thread-pool ramp-up delay and the default limit of 2 connections per host towards DeepL and Azure
+            System.Threading.ThreadPool.SetMinThreads(64, 64);
+            System.Net.ServicePointManager.DefaultConnectionLimit = 64;
+
             Uri baseAddres;
 
             baseAddres = new Uri("http://localhost:8080");

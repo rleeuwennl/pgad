@@ -275,7 +275,99 @@ public class RequestHandler : DelegatingHandler
     }
 
     private static readonly object kerkOnlineLock = new object();
-    private static readonly List<Stream> kerkOnlineClients = new List<Stream>();
+    private static readonly List<KerkOnlineSubscriber> kerkOnlineClients = new List<KerkOnlineSubscriber>();
+
+    // One SSE connection: messages are written in order by a single async pump, so a slow client only delays itself
+    private sealed class KerkOnlineSubscriber
+    {
+        private const int MaxQueued = 100;
+        private const int WriteTimeoutMs = 10000;
+        private readonly Stream stream;
+        private readonly Queue<byte[]> queue = new Queue<byte[]>();
+        private bool pumping;
+        private bool closed;
+
+        public KerkOnlineSubscriber(Stream stream)
+        {
+            this.stream = stream;
+        }
+
+        // Never blocks; returns false when the client is closed or too slow (it reconnects and receives the full text again)
+        public bool Enqueue(byte[] bytes)
+        {
+            lock (queue)
+            {
+                if (closed) return false;
+                if (queue.Count >= MaxQueued)
+                {
+                    CloseLocked();
+                    return false;
+                }
+
+                queue.Enqueue(bytes);
+                if (pumping) return true;
+                pumping = true;
+            }
+            Task.Run(Pump);
+            return true;
+        }
+
+        private async Task Pump()
+        {
+            while (true)
+            {
+                byte[] next;
+                lock (queue)
+                {
+                    if (closed || queue.Count == 0)
+                    {
+                        pumping = false;
+                        return;
+                    }
+                    next = queue.Dequeue();
+                }
+
+                try
+                {
+                    await WriteWithTimeout(next);
+                }
+                catch
+                {
+                    lock (queue) { CloseLocked(); }
+                    return;
+                }
+            }
+        }
+
+        private async Task WriteWithTimeout(byte[] data)
+        {
+            var write = WriteAndFlush(data);
+            using (var cancelDelay = new CancellationTokenSource())
+            {
+                if (await Task.WhenAny(write, Task.Delay(WriteTimeoutMs, cancelDelay.Token)) != write)
+                {
+                    write.ContinueWith(t => { var ignored = t.Exception; }, TaskContinuationOptions.OnlyOnFaulted);
+                    throw new TimeoutException();
+                }
+                cancelDelay.Cancel();
+            }
+            await write;
+        }
+
+        private async Task WriteAndFlush(byte[] data)
+        {
+            await stream.WriteAsync(data, 0, data.Length);
+            await stream.FlushAsync();
+        }
+
+        private void CloseLocked()
+        {
+            closed = true;
+            queue.Clear();
+            try { stream.Close(); } catch { }
+        }
+    }
+
     // Heartbeat detects closed connections and keeps idle streams alive
     private static readonly Timer kerkOnlineHeartbeat = new Timer(_ => BroadcastKerkOnline(": ping\n\n"), null, 15000, 15000);
 
@@ -289,19 +381,7 @@ public class RequestHandler : DelegatingHandler
         var bytes = System.Text.Encoding.UTF8.GetBytes(message);
         lock (kerkOnlineLock)
         {
-            foreach (var client in kerkOnlineClients.ToArray())
-            {
-                try
-                {
-                    client.Write(bytes, 0, bytes.Length);
-                    client.Flush();
-                }
-                catch
-                {
-                    kerkOnlineClients.Remove(client);
-                    try { client.Close(); } catch { }
-                }
-            }
+            kerkOnlineClients.RemoveAll(client => !client.Enqueue(bytes));
         }
     }
 
@@ -318,9 +398,10 @@ public class RequestHandler : DelegatingHandler
                     var path = @"c:/pgad/liturgie/kerk-online.txt";
                     var current = File.Exists(path) ? File.ReadAllText(path) : "";
                     var bytes = System.Text.Encoding.UTF8.GetBytes(KerkOnlineEvent("full", current));
-                    stream.Write(bytes, 0, bytes.Length);
-                    stream.Flush();
-                    kerkOnlineClients.Add(stream);
+                    // Queued under the same lock as the registration, so no append can arrive before the full text
+                    var client = new KerkOnlineSubscriber(stream);
+                    client.Enqueue(bytes);
+                    kerkOnlineClients.Add(client);
                 }
                 catch
                 {
@@ -632,10 +713,30 @@ public class RequestHandler : DelegatingHandler
         return Task.FromResult(new HttpResponseMessage(HttpStatusCode.BadRequest));
     }
 
-    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
-    {
-        string query = request.RequestUri.Query;
+    // Kerk-online requests (text, translation, speech) never wait; all other requests share a limited number of slots
+    private const int OtherRequestSlots = 8;
+    private static readonly SemaphoreSlim otherRequestSlots = new SemaphoreSlim(OtherRequestSlots, OtherRequestSlots);
 
+    protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        if (request.RequestUri.LocalPath.StartsWith("/api/kerkonline/", StringComparison.OrdinalIgnoreCase))
+        {
+            return await HandleRequest(request);
+        }
+
+        await otherRequestSlots.WaitAsync(cancellationToken);
+        try
+        {
+            return await HandleRequest(request);
+        }
+        finally
+        {
+            otherRequestSlots.Release();
+        }
+    }
+
+    private async Task<HttpResponseMessage> HandleRequest(HttpRequestMessage request)
+    {
         Console.Write(System.DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " =>");
         Console.Write("Request:" + request.RequestUri.LocalPath);
         var response = ProcessRequest(request);
@@ -644,10 +745,10 @@ public class RequestHandler : DelegatingHandler
 
         if (response != null)
         {
-            return response;
+            return await response;
         }
 
-        return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+        return new HttpResponseMessage(HttpStatusCode.NotFound);
     }
 
     private Task<HttpResponseMessage> HandleSitemap(HttpRequestMessage request)
